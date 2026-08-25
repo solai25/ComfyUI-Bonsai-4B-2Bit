@@ -211,14 +211,26 @@ def _load_gemlite_transformer(path: Path, *, device: str = DEFAULT_DEVICE) -> An
         "loading gemlite transformer config: bits=%d gs=%d bw=%d",
         bits, group_size, packing_bw,
     )
-    model = Flux2Transformer2DModel.from_config(cfg).to(torch.bfloat16)
+    # Build the module tree on the meta device first: `from_config` (unlike
+    # `from_pretrained`) has no low-memory path and otherwise materializes
+    # every parameter of this 4B-param model as a real fp32 tensor (~16GB)
+    # before the gemlite swap below throws almost all of it away. On a
+    # machine with 16GB of RAM that allocation itself was crashing the
+    # process (Windows access violation inside `nn.Linear.__init__`, not a
+    # catchable MemoryError) rather than raising something we could handle.
+    with torch.device("meta"):
+        model = Flux2Transformer2DModel.from_config(cfg)
+    model = model.to(torch.bfloat16)
     state = torch.load(str(state_path), map_location="cpu")
     _, remainder = _load_gemlite_layers_from_state(
         model, state,
         bits=bits, group_size=group_size, device=device,
         DType=DType, GemLiteLinearTriton=GemLiteLinearTriton,
     )
-    missing, unexpected = model.load_state_dict(remainder, strict=False)
+    # `assign=True` replaces each meta parameter with the real tensor from
+    # `remainder` directly (rather than copying into pre-existing storage,
+    # which meta tensors don't have).
+    missing, unexpected = model.load_state_dict(remainder, strict=False, assign=True)
     if unexpected:
         raise RuntimeError(f"unexpected non-gemlite state_dict keys: {unexpected[:8]}")
     #if missing:
@@ -226,7 +238,18 @@ def _load_gemlite_transformer(path: Path, *, device: str = DEFAULT_DEVICE) -> An
     # --- NEW CODE (Bypass) ---
     if missing:
         print(f"⚠️ Warning: Ignoring missing non-gemlite keys: {missing[:8]}... continuing.")
-        # We explicitly allow the model to proceed despite missing these specific layers
+        # We explicitly allow the model to proceed despite missing these specific layers.
+        # They have no entry in `remainder`, so `assign=True` above never
+        # touched them — they're still on the meta device here and must get
+        # real (zero-filled) storage or the forward pass will fail with
+        # "Cannot copy out of meta tensor".
+        with torch.no_grad():
+            for _, param in model.named_parameters():
+                if param.is_meta:
+                    param.data = torch.zeros(param.shape, dtype=param.dtype)
+            for _, buf in model.named_buffers():
+                if buf.is_meta:
+                    buf.data = torch.zeros(buf.shape, dtype=buf.dtype)
 
     model = model.to(torch.float16)
     _null_gemlite_weights(model, GemLiteLinearTriton)
