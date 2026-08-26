@@ -221,12 +221,18 @@ def _load_gemlite_transformer(path: Path, *, device: str = DEFAULT_DEVICE) -> An
     with torch.device("meta"):
         model = Flux2Transformer2DModel.from_config(cfg)
     model = model.to(torch.bfloat16)
-    state = torch.load(str(state_path), map_location="cpu")
+
+    # `mmap=True` memory-maps state_dict.pt instead of eagerly reading the
+    # whole ~1.3GB file into anonymous RAM: the OS pages tensor data in on
+    # demand (and can reclaim it under pressure) rather than the process
+    # holding a hard, swap-only allocation for the full file up front.
+    state = torch.load(str(state_path), map_location="cpu", mmap=True)
     _, remainder = _load_gemlite_layers_from_state(
         model, state,
         bits=bits, group_size=group_size, device=device,
         DType=DType, GemLiteLinearTriton=GemLiteLinearTriton,
     )
+
     # `assign=True` replaces each meta parameter with the real tensor from
     # `remainder` directly (rather than copying into pre-existing storage,
     # which meta tensors don't have).
