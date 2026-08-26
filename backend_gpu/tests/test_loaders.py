@@ -203,6 +203,7 @@ class TextEncoderLoaderTest(unittest.TestCase):
             fake_gemlite.core = fake_gemlite_core
             fake_hqq_models_hf_base = MagicMock(name="hqq.models.hf.base")
             fake_hqq_utils_patching = MagicMock(name="hqq.utils.patching")
+            fake_hqq_core_quantize = MagicMock(name="hqq.core.quantize")
             fake_loaded_model = MagicMock(name="loaded_te_model")
             fake_hqq_models_hf_base.AutoHQQHFModel.from_quantized.return_value = fake_loaded_model
 
@@ -211,6 +212,8 @@ class TextEncoderLoaderTest(unittest.TestCase):
                 "gemlite": fake_gemlite,
                 "gemlite.core": fake_gemlite_core,
                 "hqq": types.ModuleType("hqq"),
+                "hqq.core": types.ModuleType("hqq.core"),
+                "hqq.core.quantize": fake_hqq_core_quantize,
                 "hqq.models": types.ModuleType("hqq.models"),
                 "hqq.models.hf": types.ModuleType("hqq.models.hf"),
                 "hqq.models.hf.base": fake_hqq_models_hf_base,
@@ -226,6 +229,9 @@ class TextEncoderLoaderTest(unittest.TestCase):
             )
             fake_hqq_utils_patching.prepare_for_inference.assert_called_once_with(
                 fake_loaded_model, backend="gemlite",
+            )
+            fake_gemlite_core.GemLiteLinearTriton.load_config.assert_called_once_with(
+                str(artifact / "gemlite_autotune.json"), print_error=False,
             )
 
 
@@ -349,7 +355,7 @@ class GemliteTransformerLoaderTest(unittest.TestCase):
         #   m_cfg.to(bf16)                                   -> m_bf16
         #   torch.load(state_path)                           -> state
         #   _load_gemlite_layers_from_state(m_bf16, state, ...) -> (n, remainder)
-        #   m_bf16.load_state_dict(remainder, strict=False)
+        #   m_bf16.load_state_dict(remainder, strict=False, assign=True)
         #   m_bf16.to(fp16)                                  -> m_fp16
         #   _null_gemlite_weights(m_fp16, GemLite)
         #   m_fp16.to(device)                                -> m_dev
@@ -407,7 +413,9 @@ class GemliteTransformerLoaderTest(unittest.TestCase):
 
             fake_diffusers.Flux2Transformer2DModel.from_config.assert_called_once()
             m_cfg.to.assert_called_once_with("bf16-sentinel")
-            fake_torch.load.assert_called_once_with(str(path / "state_dict.pt"), map_location="cpu")
+            fake_torch.load.assert_called_once_with(
+                str(path / "state_dict.pt"), map_location="cpu", mmap=True,
+            )
 
             mock_loader.assert_called_once()
             kw = mock_loader.call_args.kwargs
@@ -418,7 +426,7 @@ class GemliteTransformerLoaderTest(unittest.TestCase):
             self.assertIs(mock_loader.call_args.args[1], fake_state)
 
             # Remainder (non-gemlite keys) goes through model.load_state_dict.
-            m_bf16.load_state_dict.assert_called_once_with(stub_remainder, strict=False)
+            m_bf16.load_state_dict.assert_called_once_with(stub_remainder, strict=False, assign=True)
             # bf16 → fp16 cast happens before device move.
             m_bf16.to.assert_called_once_with("fp16-sentinel")
             mock_nuller.assert_called_once()
@@ -536,11 +544,23 @@ class GeneratePngTest(unittest.TestCase):
     def test_passes_kwargs_to_diffusion_forward_and_returns_png(self) -> None:
         pipe = self._make_ready_pipeline()
         fake_dk, captured = self._inject_fake_diffusion_klein(image_size=(64, 48))
+        fake_gemlite_core = MagicMock(name="gemlite.core")
+        fake_gemlite = types.ModuleType("gemlite")
+        fake_gemlite.core = fake_gemlite_core
 
-        with _inject_module("backend_gpu.diffusion_klein", fake_dk):
+        with (
+            _inject_module("backend_gpu.diffusion_klein", fake_dk),
+            _inject_module("gemlite", fake_gemlite),
+            _inject_module("gemlite.core", fake_gemlite_core),
+        ):
             result = pipe.generate_png(
                 prompt="a bonsai", seed=7, steps=12, height=48, width=64, guidance=4.5,
             )
+        # Post-generation autotune-cache persist (see pipeline_gpu.generate_png):
+        # merges any newly-learned text-encoder kernel shapes back to disk.
+        fake_gemlite_core.GemLiteLinearTriton.cache_config.assert_called_once_with(
+            str(pipe.text_encoder_path / "gemlite_autotune.json"),
+        )
 
         self.assertIsInstance(result, bytes)
         self.assertTrue(result.startswith(b"\x89PNG\r\n\x1a\n"))
@@ -566,8 +586,15 @@ class GeneratePngTest(unittest.TestCase):
     def test_passes_max_sequence_length_when_set(self) -> None:
         pipe = self._make_ready_pipeline()
         fake_dk, captured = self._inject_fake_diffusion_klein()
+        fake_gemlite_core = MagicMock(name="gemlite.core")
+        fake_gemlite = types.ModuleType("gemlite")
+        fake_gemlite.core = fake_gemlite_core
 
-        with _inject_module("backend_gpu.diffusion_klein", fake_dk):
+        with (
+            _inject_module("backend_gpu.diffusion_klein", fake_dk),
+            _inject_module("gemlite", fake_gemlite),
+            _inject_module("gemlite.core", fake_gemlite_core),
+        ):
             pipe.generate_png(prompt="x", max_sequence_length=256)
         self.assertEqual(captured["max_sequence_length"], 256)
 
@@ -579,9 +606,14 @@ class GeneratePngTest(unittest.TestCase):
 
         pipe = self._make_ready_pipeline()
         fake_dk, _ = self._inject_fake_diffusion_klein()
+        fake_gemlite_core = MagicMock(name="gemlite.core")
+        fake_gemlite = types.ModuleType("gemlite")
+        fake_gemlite.core = fake_gemlite_core
 
         with (
             _inject_module("backend_gpu.diffusion_klein", fake_dk),
+            _inject_module("gemlite", fake_gemlite),
+            _inject_module("gemlite.core", fake_gemlite_core),
             patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(torch.cuda, "max_memory_allocated", return_value=256 * 1024 * 1024),
             patch.object(torch.cuda, "reset_peak_memory_stats") as mock_reset,

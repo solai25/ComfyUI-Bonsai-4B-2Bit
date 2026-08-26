@@ -211,14 +211,32 @@ def _load_gemlite_transformer(path: Path, *, device: str = DEFAULT_DEVICE) -> An
         "loading gemlite transformer config: bits=%d gs=%d bw=%d",
         bits, group_size, packing_bw,
     )
-    model = Flux2Transformer2DModel.from_config(cfg).to(torch.bfloat16)
-    state = torch.load(str(state_path), map_location="cpu")
+    # Build the module tree on the meta device first: `from_config` (unlike
+    # `from_pretrained`) has no low-memory path and otherwise materializes
+    # every parameter of this 4B-param model as a real fp32 tensor (~16GB)
+    # before the gemlite swap below throws almost all of it away. On a
+    # machine with 16GB of RAM that allocation itself was crashing the
+    # process (Windows access violation inside `nn.Linear.__init__`, not a
+    # catchable MemoryError) rather than raising something we could handle.
+    with torch.device("meta"):
+        model = Flux2Transformer2DModel.from_config(cfg)
+    model = model.to(torch.bfloat16)
+
+    # `mmap=True` memory-maps state_dict.pt instead of eagerly reading the
+    # whole ~1.3GB file into anonymous RAM: the OS pages tensor data in on
+    # demand (and can reclaim it under pressure) rather than the process
+    # holding a hard, swap-only allocation for the full file up front.
+    state = torch.load(str(state_path), map_location="cpu", mmap=True)
     _, remainder = _load_gemlite_layers_from_state(
         model, state,
         bits=bits, group_size=group_size, device=device,
         DType=DType, GemLiteLinearTriton=GemLiteLinearTriton,
     )
-    missing, unexpected = model.load_state_dict(remainder, strict=False)
+
+    # `assign=True` replaces each meta parameter with the real tensor from
+    # `remainder` directly (rather than copying into pre-existing storage,
+    # which meta tensors don't have).
+    missing, unexpected = model.load_state_dict(remainder, strict=False, assign=True)
     if unexpected:
         raise RuntimeError(f"unexpected non-gemlite state_dict keys: {unexpected[:8]}")
     #if missing:
@@ -226,7 +244,18 @@ def _load_gemlite_transformer(path: Path, *, device: str = DEFAULT_DEVICE) -> An
     # --- NEW CODE (Bypass) ---
     if missing:
         print(f"⚠️ Warning: Ignoring missing non-gemlite keys: {missing[:8]}... continuing.")
-        # We explicitly allow the model to proceed despite missing these specific layers
+        # We explicitly allow the model to proceed despite missing these specific layers.
+        # They have no entry in `remainder`, so `assign=True` above never
+        # touched them — they're still on the meta device here and must get
+        # real (zero-filled) storage or the forward pass will fail with
+        # "Cannot copy out of meta tensor".
+        with torch.no_grad():
+            for _, param in model.named_parameters():
+                if param.is_meta:
+                    param.data = torch.zeros(param.shape, dtype=param.dtype)
+            for _, buf in model.named_buffers():
+                if buf.is_meta:
+                    buf.data = torch.zeros(buf.shape, dtype=buf.dtype)
 
     model = model.to(torch.float16)
     _null_gemlite_weights(model, GemLiteLinearTriton)
@@ -247,6 +276,145 @@ def _load_transformer_for_backend(
     return _load_gemlite_transformer(path, device=device)
 
 
+# ============================================================================
+# GEMLITE-PACK CACHE FOR THE TEXT ENCODER (suttonius fork addition)
+#
+# Everything between here and the "END GEMLITE-PACK CACHE" marker inside
+# `_load_text_encoder` below exists for ONE reason: `prepare_for_inference(
+# model, backend="gemlite")` does real, unavoidable-the-first-time compute —
+# for every `HQQLinear` layer it calls `.unpack()` (decompress the HQQ-packed
+# weights back to dense uint8) and then `GemLiteLinearTriton.pack()`
+# (recompress into gemlite's own format). See:
+#   hqq/backends/gemlite.py:patch_hqq_to_gemlite
+#   gemlite/helper.py:A16Wn.from_hqqlinear / from_weights_
+# That unpack+repack is genuine computation, not I/O, and was measured at
+# ~100s on a modest GPU/CPU — nearly the entire text-encoder load time,
+# and it was being paid again on every single ComfyUI restart, because this
+# checkpoint ships pre-packed for HQQ, not for gemlite (contrast with the
+# main transformer above, which ships pre-packed gemlite weights and only
+# needs a cheap `load_state_dict`).
+#
+# The fix: after the first (slow) conversion, save the resulting
+# `W_q`/`scales`/`zeros`/`bias`/`metadata`/`orig_shape` tensors gemlite's own
+# `pack()` produced for each layer (exactly the key set gemlite's
+# `GemLiteLinearTriton.load_state_dict` expects back — see gemlite/core.py)
+# to a single cache file next to the source checkpoint. On the next load we
+# skip `prepare_for_inference` entirely and instead swap each `HQQLinear`
+# for a `GemLiteLinearTriton` via that cheap `load_state_dict` (bookkeeping
+# only, no unpack/repack) — the same pattern already used for the main
+# transformer in `_load_gemlite_layers_from_state` earlier in this file. The
+# cache is keyed on the source weight file's (size, mtime), so a
+# re-downloaded/updated checkpoint invalidates it automatically.
+#
+# TO REMOVE THIS CACHING (e.g. if this lands upstream and a maintainer wants
+# the original, simpler behavior back): delete this whole comment block, the
+# two helper functions below it (`_text_encoder_cache_fingerprint` and
+# `_swap_hqq_linear_to_gemlite_from_cache`), and inside `_load_text_encoder`
+# replace everything between its own "BEGIN"/"END GEMLITE-PACK CACHE"
+# markers with the single original line:
+#     prepare_for_inference(model, backend="gemlite")
+# ============================================================================
+
+_TEXT_ENCODER_GEMLITE_CACHE_FILENAME = "gemlite_pack_cache.pt"
+
+# Separate from the pack cache above: this is gemlite's own Triton
+# kernel-autotune cache (which splitK/gemv/gemm config wins for a given
+# shape), keyed process-globally in `gemlite.core.GEMLITE_TRITON_CONFIG_CACHE`.
+# The transformer ships a pre-benchmarked `gemlite_autotune.json` and restores
+# it via `GemLiteLinearTriton.load_config(...)` in `_load_gemlite_transformer`
+# above. The text encoder has no such shipped file — its matmul shapes depend
+# on prompt token length, which the model author never benchmarked — so
+# without this it re-autotunes from scratch on every process start the first
+# time a given shape is dispatched. We instead build this file ourselves: load
+# whatever's cached next to the artifact at boot, and merge newly-learned
+# shapes back into it after each successful generation (see `generate_png`).
+# It self-enriches across restarts/prompts rather than needing an offline
+# capture step.
+_TEXT_ENCODER_GEMLITE_AUTOTUNE_FILENAME = "gemlite_autotune.json"
+
+
+def _text_encoder_cache_fingerprint(weight_file: Path) -> str | None:
+    """Cheap (size, mtime) fingerprint of the source HQQ checkpoint, used to
+    invalidate the gemlite-pack cache if the model files change. Never
+    hashes the full ~2.8GB file — just its size + mtime.
+    """
+    if not weight_file.is_file():
+        return None
+    stat = weight_file.stat()
+    return f"{stat.st_size}-{int(stat.st_mtime)}"
+
+
+def _swap_hqq_linear_to_gemlite_from_cache(
+    model: Any,
+    cached_layers: dict[str, dict[str, Any]],
+    *,
+    device: str,
+    HQQLinear: Any,
+    GemLiteLinearTriton: Any,
+) -> tuple[int, int]:
+    """Cache-hit fast path: swap each `HQQLinear` for a `GemLiteLinearTriton`
+    via gemlite's own `load_state_dict` (cheap bookkeeping) instead of
+    `pack()` (the real unpack+repack compute this whole cache exists to
+    avoid paying twice).
+
+    Returns `(swapped, total_hqq_linear)` so the caller can tell whether the
+    cache covered every layer the live model actually has — if not (e.g. a
+    partially-written cache from an interrupted run), the caller should
+    discard the partially-swapped model and fall back to the slow path
+    rather than run with a model in a mixed state.
+    """
+    import torch
+
+    target_device = torch.device(device)
+    total = 0
+    swapped = 0
+    for fqn, module in list(model.named_modules()):
+        if not isinstance(module, HQQLinear):
+            continue
+        total += 1
+        bucket = cached_layers.get(fqn)
+        if bucket is None:
+            continue
+        W_nbits = module.meta["nbits"]
+        group_size = module.meta["group_size"]
+        if group_size is None:
+            group_size = module.in_features
+        parent_fqn, _, child_name = fqn.rpartition(".")
+        parent = model.get_submodule(parent_fqn) if parent_fqn else model
+        gl = GemLiteLinearTriton(
+            W_nbits=W_nbits,
+            group_size=group_size,
+            in_features=module.in_features,
+            out_features=module.out_features,
+        )
+        gl.load_state_dict(dict(bucket))
+        # gemlite's own `load_state_dict` assigns plain tensors (it just pops
+        # them off the given dict), unlike `pack()` which wraps the same
+        # fields as real `torch.nn.Parameter`s. A plain-tensor attribute is
+        # invisible to `nn.Module.to(...)` — and this text encoder gets
+        # shuffled CPU<->GPU around each use (see diffusion_klein.py's
+        # `text_encoder.to(transformer_device)` / `.to("cpu")`) to avoid
+        # holding it on GPU alongside the transformer. Without re-wrapping
+        # here, that shuffle silently skips these tensors, leaving them on
+        # CPU and causing Triton to fail with "cpu tensor?" errors of the
+        # actual generation step — not here at load time. Re-wrapping as
+        # real Parameters (matching `pack()`) makes them move correctly.
+        gl.W_q = torch.nn.Parameter(gl.W_q.to(target_device), requires_grad=False)
+        gl.scales = torch.nn.Parameter(gl.scales.to(target_device), requires_grad=False)
+        gl.zeros = torch.nn.Parameter(gl.zeros.to(target_device), requires_grad=False)
+        if gl.bias is not None:
+            gl.bias = torch.nn.Parameter(gl.bias.to(target_device), requires_grad=False)
+        gl.device = target_device
+        setattr(parent, child_name, gl)
+        swapped += 1
+    return swapped, total
+
+# ============================================================================
+# END GEMLITE-PACK CACHE helper definitions (see _load_text_encoder below
+# for where this cache is actually used)
+# ============================================================================
+
+
 def _load_text_encoder(path: Path, *, device: str = DEFAULT_DEVICE) -> Any:
     """Load the HQQ-4bit Klein text encoder and gemlite-patch it for inference.
 
@@ -259,17 +427,88 @@ def _load_text_encoder(path: Path, *, device: str = DEFAULT_DEVICE) -> Any:
             "see scripts/pack_klein_text_encoder_to_gemlite.py."
         )
     import torch
-    from gemlite.core import set_packing_bitwidth
+    from gemlite.core import GemLiteLinearTriton, set_packing_bitwidth
+    from hqq.core.quantize import HQQLinear
     from hqq.models.hf.base import AutoHQQHFModel
     from hqq.utils.patching import prepare_for_inference
 
     set_packing_bitwidth(8)
+    autotune_path = path / _TEXT_ENCODER_GEMLITE_AUTOTUNE_FILENAME
+    if GemLiteLinearTriton.load_config(str(autotune_path), print_error=False):
+        log.info("loaded text-encoder gemlite autotune cache from %s", autotune_path)
+    else:
+        log.info("no text-encoder gemlite autotune cache at %s (will be created after first generation)", autotune_path)
     model = AutoHQQHFModel.from_quantized(
         str(path),
         compute_dtype=torch.float16,
         device=device,
     )
-    prepare_for_inference(model, backend="gemlite")
+
+    # BEGIN GEMLITE-PACK CACHE — see the big comment block above this
+    # function for the full rationale. To remove: delete down to the
+    # matching "END GEMLITE-PACK CACHE" marker and replace with the single
+    # original line `prepare_for_inference(model, backend="gemlite")`.
+    cache_path = path / _TEXT_ENCODER_GEMLITE_CACHE_FILENAME
+    fingerprint = _text_encoder_cache_fingerprint(path / "qmodel.pt")
+
+    cached_layers: dict[str, dict[str, Any]] | None = None
+    if fingerprint is not None and cache_path.is_file():
+        try:
+            # `mmap=True` here for the same reason it's used on the
+            # transformer's state_dict.pt above: this cache file is close to
+            # 2GB, and memory-mapping it lets the OS page it in on demand
+            # instead of the process eagerly reading the whole thing.
+            cache_blob = torch.load(cache_path, map_location="cpu", weights_only=True, mmap=True)
+        except Exception as exc:
+            log.warning("gemlite text-encoder cache at %s could not be read (%s); rebuilding", cache_path, exc)
+            cache_blob = None
+        if cache_blob is not None and cache_blob.get("fingerprint") == fingerprint:
+            cached_layers = cache_blob["layers"]
+        elif cache_blob is not None:
+            log.info("gemlite text-encoder cache at %s is stale (source checkpoint changed); rebuilding", cache_path)
+
+    used_cache = False
+    if cached_layers is not None:
+        swapped, total_hqq_linear = _swap_hqq_linear_to_gemlite_from_cache(
+            model, cached_layers, device=device,
+            HQQLinear=HQQLinear, GemLiteLinearTriton=GemLiteLinearTriton,
+        )
+        if swapped > 0 and swapped == total_hqq_linear:
+            log.info("loaded %d gemlite text-encoder layers from cache: %s", swapped, cache_path)
+            used_cache = True
+        else:
+            log.warning(
+                "gemlite text-encoder cache at %s only covered %d/%d layers; "
+                "discarding partial swap and rebuilding from scratch",
+                cache_path, swapped, total_hqq_linear,
+            )
+            model = AutoHQQHFModel.from_quantized(
+                str(path), compute_dtype=torch.float16, device=device,
+            )
+
+    if not used_cache:
+        prepare_for_inference(model, backend="gemlite")
+        if fingerprint is not None:
+            layers_to_cache: dict[str, dict[str, Any]] = {}
+            for fqn, module in model.named_modules():
+                if isinstance(module, GemLiteLinearTriton):
+                    layers_to_cache[fqn] = {
+                        "W_q": module.W_q.detach().to("cpu"),
+                        "scales": module.scales.detach().to("cpu"),
+                        "zeros": module.zeros.detach().to("cpu"),
+                        "bias": module.bias.detach().to("cpu") if module.bias is not None else None,
+                        "metadata": module.metadata.detach().to("cpu"),
+                        "orig_shape": module.orig_shape.detach().to("cpu"),
+                    }
+            try:
+                torch.save({"fingerprint": fingerprint, "layers": layers_to_cache}, cache_path)
+                log.info(
+                    "cached %d gemlite text-encoder layers to %s for faster future loads",
+                    len(layers_to_cache), cache_path,
+                )
+            except Exception as exc:
+                log.warning("failed to write gemlite text-encoder cache to %s (%s)", cache_path, exc)
+    # END GEMLITE-PACK CACHE
     return model
 
 
@@ -525,6 +764,15 @@ class GpuPipeline:
             forward_kwargs["max_sequence_length"] = max_sequence_length
 
         image = diffusion_klein.diffusion_forward(**forward_kwargs)
+
+        if self.text_encoder_path is not None:
+            try:
+                from gemlite.core import GemLiteLinearTriton
+                autotune_path = self.text_encoder_path / _TEXT_ENCODER_GEMLITE_AUTOTUNE_FILENAME
+                GemLiteLinearTriton.cache_config(str(autotune_path))
+                log.info("persisted text-encoder gemlite autotune cache to %s", autotune_path)
+            except Exception as exc:
+                log.warning("could not persist text-encoder gemlite autotune cache: %s", exc)
 
         self.last_peak_memory_mb = (
             torch.cuda.max_memory_allocated() / (1024**2)

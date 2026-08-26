@@ -1,3 +1,4 @@
 hqq
 gemlite
 triton-windows
+diffusers
