@@ -355,7 +355,7 @@ class GemliteTransformerLoaderTest(unittest.TestCase):
         #   m_cfg.to(bf16)                                   -> m_bf16
         #   torch.load(state_path)                           -> state
         #   _load_gemlite_layers_from_state(m_bf16, state, ...) -> (n, remainder)
-        #   m_bf16.load_state_dict(remainder, strict=False)
+        #   m_bf16.load_state_dict(remainder, strict=False, assign=True)
         #   m_bf16.to(fp16)                                  -> m_fp16
         #   _null_gemlite_weights(m_fp16, GemLite)
         #   m_fp16.to(device)                                -> m_dev
@@ -413,7 +413,9 @@ class GemliteTransformerLoaderTest(unittest.TestCase):
 
             fake_diffusers.Flux2Transformer2DModel.from_config.assert_called_once()
             m_cfg.to.assert_called_once_with("bf16-sentinel")
-            fake_torch.load.assert_called_once_with(str(path / "state_dict.pt"), map_location="cpu")
+            fake_torch.load.assert_called_once_with(
+                str(path / "state_dict.pt"), map_location="cpu", mmap=True,
+            )
 
             mock_loader.assert_called_once()
             kw = mock_loader.call_args.kwargs
@@ -424,7 +426,7 @@ class GemliteTransformerLoaderTest(unittest.TestCase):
             self.assertIs(mock_loader.call_args.args[1], fake_state)
 
             # Remainder (non-gemlite keys) goes through model.load_state_dict.
-            m_bf16.load_state_dict.assert_called_once_with(stub_remainder, strict=False)
+            m_bf16.load_state_dict.assert_called_once_with(stub_remainder, strict=False, assign=True)
             # bf16 → fp16 cast happens before device move.
             m_bf16.to.assert_called_once_with("fp16-sentinel")
             mock_nuller.assert_called_once()
