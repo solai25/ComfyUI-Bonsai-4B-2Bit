@@ -317,6 +317,21 @@ def _load_transformer_for_backend(
 
 _TEXT_ENCODER_GEMLITE_CACHE_FILENAME = "gemlite_pack_cache.pt"
 
+# Separate from the pack cache above: this is gemlite's own Triton
+# kernel-autotune cache (which splitK/gemv/gemm config wins for a given
+# shape), keyed process-globally in `gemlite.core.GEMLITE_TRITON_CONFIG_CACHE`.
+# The transformer ships a pre-benchmarked `gemlite_autotune.json` and restores
+# it via `GemLiteLinearTriton.load_config(...)` in `_load_gemlite_transformer`
+# above. The text encoder has no such shipped file — its matmul shapes depend
+# on prompt token length, which the model author never benchmarked — so
+# without this it re-autotunes from scratch on every process start the first
+# time a given shape is dispatched. We instead build this file ourselves: load
+# whatever's cached next to the artifact at boot, and merge newly-learned
+# shapes back into it after each successful generation (see `generate_png`).
+# It self-enriches across restarts/prompts rather than needing an offline
+# capture step.
+_TEXT_ENCODER_GEMLITE_AUTOTUNE_FILENAME = "gemlite_autotune.json"
+
 
 def _text_encoder_cache_fingerprint(weight_file: Path) -> str | None:
     """Cheap (size, mtime) fingerprint of the source HQQ checkpoint, used to
@@ -418,6 +433,11 @@ def _load_text_encoder(path: Path, *, device: str = DEFAULT_DEVICE) -> Any:
     from hqq.utils.patching import prepare_for_inference
 
     set_packing_bitwidth(8)
+    autotune_path = path / _TEXT_ENCODER_GEMLITE_AUTOTUNE_FILENAME
+    if GemLiteLinearTriton.load_config(str(autotune_path), print_error=False):
+        log.info("loaded text-encoder gemlite autotune cache from %s", autotune_path)
+    else:
+        log.info("no text-encoder gemlite autotune cache at %s (will be created after first generation)", autotune_path)
     model = AutoHQQHFModel.from_quantized(
         str(path),
         compute_dtype=torch.float16,
@@ -744,6 +764,15 @@ class GpuPipeline:
             forward_kwargs["max_sequence_length"] = max_sequence_length
 
         image = diffusion_klein.diffusion_forward(**forward_kwargs)
+
+        if self.text_encoder_path is not None:
+            try:
+                from gemlite.core import GemLiteLinearTriton
+                autotune_path = self.text_encoder_path / _TEXT_ENCODER_GEMLITE_AUTOTUNE_FILENAME
+                GemLiteLinearTriton.cache_config(str(autotune_path))
+                log.info("persisted text-encoder gemlite autotune cache to %s", autotune_path)
+            except Exception as exc:
+                log.warning("could not persist text-encoder gemlite autotune cache: %s", exc)
 
         self.last_peak_memory_mb = (
             torch.cuda.max_memory_allocated() / (1024**2)
